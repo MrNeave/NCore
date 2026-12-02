@@ -53,18 +53,25 @@ jobs:
           echo 'Signing key matches.'
           stage=release-download
           echo '[2/5] Checking published release and NCore.jar'
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,assets > release.json || fail 'Release lookup failed: check tag, repository and permissions.'
+          printf 'Repository: %s | Release tag: %s\n' "$GITHUB_REPOSITORY" "$TAG"
+          gh api --method GET "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > release.json || {
+            echo 'Checking repository and available release tags:'
+            gh api --method GET "repos/$GITHUB_REPOSITORY" --jq '{full_name,private,visibility}' || true
+            gh api --method GET "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --jq '.[] | {tag_name,draft,prerelease}' || true
+            fail 'REST release lookup failed; see GitHub API error above.'
+          }
           python3 - <<'PY'
           import json, sys
           x=json.load(open('release.json'))
           def fail(message):
               sys.exit('::error::'+message)
-          if x['isDraft'] or x['isPrerelease']:
+          if x['draft'] or x['prerelease']:
               fail('Release must be published and not a prerelease.')
           if not any(a['name']=='NCore.jar' for a in x['assets']):
               fail('Missing release asset: upload the JAR with the exact name NCore.jar.')
           PY
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'NCore.jar' || fail 'Could not download NCore.jar.'
+          asset_id=$(python3 -c 'import json; print(next(a["id"] for a in json.load(open("release.json"))["assets"] if a["name"]=="NCore.jar"))')
+          gh api --method GET -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" > NCore.jar || fail 'REST asset download failed.' 
           stage=jar-validation
           echo '[3/5] Validating JAR and creating manifest'
           python3 - <<'PY'
