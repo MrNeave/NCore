@@ -1,0 +1,64 @@
+name: Sign NCore release
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (v1.20.64)
+        required: true
+        type: string
+permissions:
+  contents: write
+concurrency:
+  group: ncore-sign-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+jobs:
+  sign:
+    if: github.repository == 'MrNeave/NCore'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate and sign release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          SIGNING_KEY: ${{ secrets.NCORE_SIGNING_KEY }}
+          NCORE_KEY_PASSPHRASE: ${{ secrets.NCORE_KEY_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$TAG" =~ ^v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$ ]]
+          test -n "$SIGNING_KEY"
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          printf '%s\n' "$SIGNING_KEY" > signing.key
+          unset SIGNING_KEY
+          cat > askpass <<'SH'
+          #!/bin/sh
+          printf '%s\n' "$NCORE_KEY_PASSPHRASE"
+          SH
+          chmod 700 askpass
+          export SSH_ASKPASS="$work/askpass" SSH_ASKPASS_REQUIRE=force DISPLAY=ncore
+          pub=$(ssh-keygen -y -f signing.key | awk '{print $1 " " $2}')
+          test "$pub" = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF2cJ08HF7HyPGDWr8rENGca5uZ8qqQASAv0MlSOHlGk'
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease | python3 -c 'import json,sys; x=json.load(sys.stdin); assert not x["isDraft"] and not x["isPrerelease"]'
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'NCore.jar'
+          python3 - <<'PY'
+          import os, zipfile, json, hashlib, re
+          version=os.environ['TAG'][1:]
+          with zipfile.ZipFile('NCore.jar') as z:
+              assert z.testzip() is None
+              assert len(z.namelist()) == len(set(z.namelist()))
+              v=json.loads(z.read('velocity-plugin.json'))
+              assert v['id']=='ncore' and v['version']==version
+              p=z.read('plugin.yml').decode()
+              assert re.search(r'^name:\s*NCore\s*$',p,re.M)
+              assert re.search(r'^version:\s*[\"\']?'+re.escape(version)+r'[\"\']?\s*$',p,re.M)
+          with open('NCore.jar','rb') as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
+          with open('manifest.json','w') as f: json.dump({'version':version,'sha256':digest},f,separators=(',',':'))
+          PY
+          ssh-keygen -Y sign -f signing.key -n ncore-release manifest.json
+          mv manifest.json.sig manifest.sig
+          gh release upload "$TAG" manifest.json manifest.sig --repo "$GITHUB_REPOSITORY" --clobber
