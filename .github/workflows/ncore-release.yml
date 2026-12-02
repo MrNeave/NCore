@@ -1,0 +1,95 @@
+name: Sign NCore release
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (e.g. v1.20.70)
+        required: true
+        type: string
+permissions:
+  contents: write
+concurrency:
+  group: ncore-sign-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+jobs:
+  sign:
+    if: github.repository == 'MrNeave/NCore'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate and sign release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          SIGNING_KEY: ${{ secrets.NCORE_SIGNING_KEY }}
+          NCORE_KEY_PASSPHRASE: ${{ secrets.NCORE_KEY_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          fail() { printf '::error::%s\n' "$1"; exit 1; }
+          stage=initialization
+          trap 'printf "::error::Stage %s failed (line %s)\n" "$stage" "$LINENO"' ERR
+          [[ "$TAG" =~ ^v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$ ]] || fail 'Invalid release tag; expected v1.20.70 format.'
+          [[ -n "$SIGNING_KEY" ]] || fail 'Missing secret NCORE_SIGNING_KEY.'
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          stage=key-validation
+          echo '[1/5] Validating signing key'
+          printf '%s\n' "$SIGNING_KEY" | tr -d '\r' > signing.key
+          unset SIGNING_KEY
+          chmod 600 signing.key
+          cat > askpass <<'SH'
+          #!/bin/sh
+          printf '%s\n' "$NCORE_KEY_PASSPHRASE"
+          SH
+          chmod 700 askpass
+          export SSH_ASKPASS="$work/askpass" SSH_ASKPASS_REQUIRE=force DISPLAY=ncore
+          pub=$(ssh-keygen -y -f signing.key | awk '{print $1 " " $2}') || fail 'Cannot read signing key: check private key format and passphrase.'
+          expected='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILFok9aky3vok74JjCTbxfRIXeUzoA5igQtVPH5+smZ9'
+          [[ "$pub" == "$expected" ]] || fail 'NCORE_SIGNING_KEY does not match the public key embedded in NCore 1.20.68 and later. Copy ncore-release (not .pub) into the secret.'
+          echo 'Signing key matches.'
+          stage=release-download
+          echo '[2/5] Checking published release and NCore.jar'
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,assets > release.json || fail 'Release lookup failed: check tag, repository and permissions.'
+          python3 - <<'PY'
+          import json, sys
+          x=json.load(open('release.json'))
+          def fail(message):
+              sys.exit('::error::'+message)
+          if x['isDraft'] or x['isPrerelease']:
+              fail('Release must be published and not a prerelease.')
+          if not any(a['name']=='NCore.jar' for a in x['assets']):
+              fail('Missing release asset: upload the JAR with the exact name NCore.jar.')
+          PY
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'NCore.jar' || fail 'Could not download NCore.jar.'
+          stage=jar-validation
+          echo '[3/5] Validating JAR and creating manifest'
+          python3 - <<'PY'
+          import os, zipfile, json, hashlib, re, sys
+          version=os.environ['TAG'][1:]
+          def require(condition, message):
+              if not condition: sys.exit('::error::'+message)
+          with zipfile.ZipFile('NCore.jar') as z:
+              require(z.testzip() is None, 'Corrupted JAR entry.')
+              require(len(z.namelist()) == len(set(z.namelist())), 'Duplicate JAR entries.')
+              v=json.loads(z.read('velocity-plugin.json'))
+              require(v['id']=='ncore' and v['version']==version, 'Velocity plugin ID/version does not match tag.')
+              p=z.read('plugin.yml').decode()
+              require(re.search(r'^name:\s*NCore\s*$',p,re.M), 'Incorrect Paper plugin name.')
+              require(re.search(r'^version:\s*["\']?'+re.escape(version)+r'["\']?\s*$',p,re.M), 'Paper plugin version does not match tag.')
+          with open('NCore.jar','rb') as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
+          with open('manifest.json','w') as f: json.dump({'version':version,'sha256':digest},f,separators=(',',':'))
+          PY
+          stage=sign-and-verify
+          echo '[4/5] Signing and verifying manifest'
+          ssh-keygen -Y sign -f signing.key -n ncore-release manifest.json || fail 'Signing failed.'
+          mv manifest.json.sig manifest.sig
+          printf 'ncore %s\n' "$expected" > allowed_signers
+          ssh-keygen -Y verify -f allowed_signers -I ncore -n ncore-release -s manifest.sig < manifest.json || fail 'Signature verification failed.'
+          stage=release-upload
+          echo '[5/5] Uploading signed manifest'
+          gh release upload "$TAG" manifest.json manifest.sig --repo "$GITHUB_REPOSITORY" --clobber || fail 'Upload failed: check Actions contents write permissions and release restrictions.'
+          echo 'Release signed successfully.'
