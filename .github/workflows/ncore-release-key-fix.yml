@@ -42,7 +42,7 @@ jobs:
           chmod 700 askpass
           export SSH_ASKPASS="$work/askpass" SSH_ASKPASS_REQUIRE=force DISPLAY=ncore
           pub=$(ssh-keygen -y -f signing.key | awk '{print $1 " " $2}')
-          test "$pub" = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF2cJ08HF7HyPGDWr8rENGca5uZ8qqQASAv0MlSOHlGk'
+          test "$pub" = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILFok9aky3vok74JjCTbxfRIXeUzoA5igQtVPH5+smZ9'
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease | python3 -c 'import json,sys; x=json.load(sys.stdin); assert not x["isDraft"] and not x["isPrerelease"]'
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'NCore.jar'
           python3 - <<'PY'
@@ -62,3 +62,4 @@ jobs:
           ssh-keygen -Y sign -f signing.key -n ncore-release manifest.json
           mv manifest.json.sig manifest.sig
           gh release upload "$TAG" manifest.json manifest.sig --repo "$GITHUB_REPOSITORY" --clobber
+
